@@ -8,22 +8,30 @@ program listening is that server's.
 """
 import ctypes
 import ctypes.wintypes as wt
+import json
 import os
 import re
 import socket
 import subprocess
+import time
 from dataclasses import dataclass, field
+from pathlib import Path
 
 TH32CS_SNAPPROCESS = 0x2
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 PROCESS_VM_READ = 0x0010
+SYNCHRONIZE = 0x100000
+PROCESS_TERMINATE = 0x0001
+WAIT_MOST = 64  # handles one wait can take
 PROCESS_BASIC_INFORMATION_CLASS = 0  # NtQueryInformationProcess classes
 PROCESS_COMMAND_LINE_INFORMATION = 60  # (Windows 8.1+)
 PEB_PROCESS_PARAMETERS, PARAMETERS_CURRENT_DIRECTORY = 0x20, 0x38  # offsets in a 64-bit process (as psutil reads them)
+PARAMETERS_ENVIRONMENT, PARAMETERS_ENVIRONMENT_SIZE = 0x80, 0x3F0
 STATUS_INFO_LENGTH_MISMATCH = 0xC0000004
 TCP_TABLE_OWNER_PID_LISTENER = 3
 AF_INET, AF_INET6 = 2, 23
 ERROR_INSUFFICIENT_BUFFER = 122
+STILL_ACTIVE = 259
 ANCESTORS = 10  # how far up the parent processes to look
 
 
@@ -63,6 +71,17 @@ kernel32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
 kernel32.OpenProcess.restype = ctypes.c_void_p
 kernel32.QueryFullProcessImageNameW.argtypes = [ctypes.c_void_p, wt.DWORD, wt.LPWSTR, ctypes.POINTER(wt.DWORD)]
 kernel32.GetProcessTimes.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(wt.FILETIME)] * 4
+kernel32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
+kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, wt.DWORD]
+kernel32.WaitForSingleObject.restype = wt.DWORD
+kernel32.CreateJobObjectW.argtypes, kernel32.CreateJobObjectW.restype = [ctypes.c_void_p, wt.LPCWSTR], ctypes.c_void_p
+kernel32.SetInformationJobObject.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+kernel32.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(wt.BOOL)]
+kernel32.WaitForMultipleObjects.argtypes = [wt.DWORD, ctypes.c_void_p, wt.BOOL, wt.DWORD]
+kernel32.WaitForMultipleObjects.restype = wt.DWORD
+kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, wt.UINT]
+kernel32.GetTickCount64.restype = ctypes.c_ulonglong
 kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
 kernel32.ReadProcessMemory.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
                                        ctypes.POINTER(ctypes.c_size_t)]
@@ -98,6 +117,110 @@ class Holder:
     folder: str | None = None  # the registered server folder it comes from
     hint: str | None = None  # otherwise: the folder it seems to run from, e.g. D:\code_files\other-project
     chain: list[Process] = field(default_factory=list, repr=False)
+
+
+class Handle:
+    """A process held open: Windows keeps its exit code, and gives its ID to no other program meanwhile."""
+
+    def __init__(self, handle: int, pid: int):
+        self._handle, self.pid = handle, pid
+        self.created = self._times()[0]
+
+    @classmethod
+    def open(cls, pid: int, created: int | None = None) -> "Handle | None":
+        """None when it doesn't run any more: gone, ended, or (given its start time) its ID is another program's."""
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE, False, pid)
+        if not handle:
+            return None
+        process = cls(handle, pid)
+        return process if process.exit_code() is None and created in (None, process.created) else None
+
+    def _times(self) -> tuple[int, ...]:
+        """When it started and ended, and the processor time it used (kernel, user)."""
+        times = [wt.FILETIME() for _ in range(4)]
+        kernel32.GetProcessTimes(self._handle, *(ctypes.byref(t) for t in times))
+        return tuple((t.dwHighDateTime << 32) | t.dwLowDateTime for t in times)
+
+    def exit_code(self) -> int | None:
+        """None while it runs."""
+        code = wt.DWORD()
+        kernel32.GetExitCodeProcess(self._handle, ctypes.byref(code))
+        if code.value == STILL_ACTIVE and kernel32.WaitForSingleObject(self._handle, 0) != 0:
+            return None  # (a program can also end with that very code)
+        return code.value
+
+    def ended_at(self) -> float:
+        """When it ended, once it has (as time.time() gives it)."""
+        return self._times()[1] / 1e7 - 11644473600
+
+    def cpu_time(self) -> int:
+        return sum(self._times()[2:])
+
+    def __del__(self):
+        kernel32.CloseHandle(self._handle)
+
+
+class JOB_LIMITS(ctypes.Structure):  # JOBOBJECT_BASIC_LIMIT_INFORMATION
+    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
+                ("LimitFlags", wt.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wt.DWORD),
+                ("Affinity", ctypes.c_size_t), ("PriorityClass", wt.DWORD), ("SchedulingClass", wt.DWORD),
+                ("IoInfo", ctypes.c_ulonglong * 6), ("Memory", ctypes.c_size_t * 4)]  # ...EXTENDED_LIMIT_INFORMATION
+
+
+class Family:
+    """A program and everything started from it, also once those in between have ended (a Windows job, used only to
+    tell who belongs to it: it limits nothing, and nothing ends with it)."""
+
+    def __init__(self, process_handle: int):
+        self._job = kernel32.CreateJobObjectW(None, None)
+        limits = JOB_LIMITS(LimitFlags=0x800)  # BREAKAWAY_OK: a program that wants out of the job still can
+        self.works = bool(self._job and kernel32.SetInformationJobObject(self._job, 9, ctypes.byref(limits),
+                                                                         ctypes.sizeof(limits))
+                          and kernel32.AssignProcessToJobObject(self._job, process_handle))
+
+    def __contains__(self, pid: int) -> bool:
+        handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid) if self.works else None
+        if not handle:
+            return False
+        inside = wt.BOOL(0)
+        kernel32.IsProcessInJob(handle, self._job, ctypes.byref(inside))
+        kernel32.CloseHandle(handle)
+        return bool(inside.value)
+
+    def __del__(self):
+        if self._job:
+            kernel32.CloseHandle(self._job)
+
+
+def wait_for_end(processes: list[Handle], seconds: float) -> bool:
+    """Waits until one of these ends, at most this long; whether one did."""
+    processes = processes[:WAIT_MOST]
+    if not processes:
+        time.sleep(seconds)
+        return False
+    handles = (ctypes.c_void_p * len(processes))(*(p._handle for p in processes))
+    return kernel32.WaitForMultipleObjects(len(processes), handles, False, int(seconds * 1000)) < len(processes)
+
+
+def pc_started() -> int:
+    """When Windows started, as a process's start time is given."""
+    return int((time.time() - kernel32.GetTickCount64() / 1000 + 11644473600) * 1e7)
+
+
+def write_json(path: Path, data) -> None:
+    """Writes the file in full before it takes the old one's place, so a crash can't leave half a file. Another program
+    that has the old one open (a virus scan, an editor) can hold that up for a moment."""
+    new = path.with_suffix(".tmp")
+    new.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    for attempt in range(10):
+        try:
+            os.replace(new, path)
+            return
+        except PermissionError:
+            if attempt == 9:
+                raise
+            time.sleep(0.05)
 
 
 def listeners() -> dict[int, set[int]]:
@@ -164,7 +287,37 @@ def _cwd(handle) -> str:
     return text.value if folder.Length and _read(handle, folder.Buffer or 0, text, folder.Length) else ""
 
 
-def _details(process: Process) -> Process:
+def last_exit_code(pid: int) -> int | None:
+    """How the last program that a cmd ran ended: it notes that in its own environment, as =ExitCode (64-bit only)."""
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, False, pid)
+    if not handle:
+        return None
+    try:
+        info, parameters = PROCESS_BASIC_INFORMATION(), ctypes.c_void_p()
+        address, size = ctypes.c_void_p(), ctypes.c_size_t()
+        wow64 = wt.BOOL(0)
+        if (not kernel32.IsWow64Process(handle, ctypes.byref(wow64)) or wow64.value
+                or ntdll.NtQueryInformationProcess(handle, PROCESS_BASIC_INFORMATION_CLASS, ctypes.byref(info),
+                                                ctypes.sizeof(info), None)
+                or not _read(handle, (info.PebBaseAddress or 0) + PEB_PROCESS_PARAMETERS, parameters)
+                or not _read(handle, (parameters.value or 0) + PARAMETERS_ENVIRONMENT, address)
+                or not _read(handle, (parameters.value or 0) + PARAMETERS_ENVIRONMENT_SIZE, size)
+                or not 0 < size.value < 1 << 20):
+            return None
+        raw = (ctypes.c_wchar * (size.value // 2))()
+        if not _read(handle, address.value, raw):
+            return None
+        for entry in raw[:].split("\0"):
+            if entry.startswith("=ExitCode="):
+                return int(entry[10:], 16)
+    except ValueError:
+        pass
+    finally:
+        kernel32.CloseHandle(handle)
+    return None
+
+
+def details(process: Process) -> Process:
     """Fill in the program's full path, command line, folder and start time (left empty where access is denied)."""
     if process.looked or process.pid in (0, 4):
         return process
@@ -205,30 +358,12 @@ def ancestry(pid: int, processes: dict[int, Process]) -> list[Process]:
     seen: set[int] = set()
     while pid in processes and pid not in seen and pid not in (0, 4) and len(chain) < ANCESTORS:
         seen.add(pid)
-        process = _details(processes[pid])
+        process = details(processes[pid])
         if chain and chain[-1].created and process.created and process.created > chain[-1].created:
             break
         chain.append(process)
         pid = process.parent
     return chain
-
-
-def leftover_window(chain: list[Process], processes: dict[int, Process]) -> Process | None:
-    """The console window a server runs in that stays open after it's stopped: a `cmd /k` (start "..." cmd /k "..."
-    in its start.bat) at the top of its chain, whose parent, the start.bat that opened it, has finished. Never a
-    terminal someone opened themselves: its parent (VS Code, Windows Terminal) still runs. Nor Server Manager's own
-    window: a server it started in the foreground has Server Manager in its chain, so the chain ends below it."""
-    mine = next((i for i, p in enumerate(chain) if p.pid == os.getpid()), len(chain))
-    chain = chain[:mine]
-    if not chain:
-        return None
-    top = chain[-1]
-    if top.name.lower() != "cmd.exe" or not re.search(r"(?:^|\s)/k(?:\s|$)", top.command_line, re.I):
-        return None
-    parent = processes.get(top.parent)
-    if parent is not None and not (_details(parent).created > top.created > 0):  # a newer process with its ID
-        return None
-    return top
 
 
 def folder_key(folder: str) -> str:
@@ -314,7 +449,16 @@ class Ports:
         return dict(sorted(found.items()))
 
 
-def kill(pid: int, tree: bool = True) -> None:
-    """End a program, and with `tree` the programs it started."""
-    subprocess.run(["taskkill", "/PID", str(pid), "/F"] + (["/T"] if tree else []), capture_output=True, text=True,
+def kill(pid: int) -> None:
+    """End a program and the programs it started."""
+    subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"], capture_output=True, text=True,
                    creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+def kill_all(pids: list[int]) -> None:
+    """End these programs, and only these. Directly: taskkill takes a second, and others wait for this."""
+    for pid in pids:
+        handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+        if handle:
+            kernel32.TerminateProcess(handle, 1)
+            kernel32.CloseHandle(handle)

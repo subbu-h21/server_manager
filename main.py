@@ -1,26 +1,32 @@
 import json
+import logging
 import os
-import subprocess
+import threading
 import time
 import uuid
+from collections import defaultdict
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
-from processes import Holder, Ports, folder_key, kill, leftover_window
+from processes import Holder, Ports, folder_key, kill, write_json
+from terminals import Terminals
 
 BASE_DIR = Path(__file__).parent
 SERVERS_FILE = BASE_DIR / "servers.json"
 INDEX_FILE = BASE_DIR / "index.html"
 PORT = 8770  # not 8002: common dev ports would clash with the servers this manages
-START_WAIT = 120.0  # a started server counts as "starting" this long (frontend builds take ~30 s)
+START_WAIT = 30.0  # a started server counts as "starting" this long, and for as long as its start.bat is at work
 FREE_WAIT = 10.0  # after stopping whatever held a port, how long to wait for the port to be free
 STOP_CHECK = 3.0  # after stopping a server, check this long later that it's really gone from its ports
 MOVE_WINDOW = 20  # a server found listening up to this far above its port has moved there
 
 app = FastAPI()
+last_up: dict[str, bool] = {}  # server id -> whether it ran, the last time that could be told
+servers_lock = threading.RLock()  # held while reading or changing servers.json: requests run at the same time
+changing: defaultdict[str, threading.Lock] = defaultdict(threading.Lock)  # server id -> held while it starts or stops
 starting: dict[str, float] = {}  # server id -> until when it counts as starting
 
 
@@ -42,13 +48,22 @@ def seed_servers_file():
 
 
 def load_servers():
-    if not SERVERS_FILE.exists():
-        return []
-    return json.loads(SERVERS_FILE.read_text())
+    with servers_lock:
+        if not SERVERS_FILE.exists():
+            return []
+        try:
+            servers = json.loads(SERVERS_FILE.read_text(encoding="utf-8-sig"))
+            if not isinstance(servers, list) or not all(
+                    isinstance(s, dict) and {"id", "name", "start_script", "port"} <= s.keys() for s in servers):
+                raise ValueError("it isn't a list of servers")
+        except ValueError as error:  # left as it is, to be repaired
+            raise HTTPException(status_code=500, detail=f"servers.json can't be read: {error}")
+        return servers
 
 
 def save_servers(servers):
-    SERVERS_FILE.write_text(json.dumps(servers, indent=2))
+    with servers_lock:
+        write_json(SERVERS_FILE, servers)
 
 
 def server_folder(server) -> str:
@@ -79,7 +94,7 @@ def own_ports(server, servers, ports: Ports) -> dict[int, list[int]]:
 def server_status(server, servers, ports: Ports) -> dict:
     """running: a program from its folder listens on its port. other_port: one listens, but only elsewhere (it moved,
     e.g. because its port was taken). port_taken: another program holds its port. starting: started from here in the
-    last START_WAIT seconds, not listening yet. stopped: none of these."""
+    last START_WAIT seconds or its start.bat still at work, not listening yet. stopped: none of these."""
     own = own_ports(server, servers, ports)
     others = [h for h in ports.holders(server["port"]) if h.folder != folder_key(server_folder(server))]
     if server["port"] in own:
@@ -90,7 +105,8 @@ def server_status(server, servers, ports: Ports) -> dict:
         starting.pop(server["id"], None)
     elif others:
         state = "port_taken"
-    elif starting.get(server["id"], 0) > time.monotonic():
+    elif ((starting.get(server["id"], 0) > time.monotonic() and not terminals.stopped_with_error(server["id"]))
+          or terminals.starting(server["id"])):
         state = "starting"
     else:
         state = "stopped"
@@ -103,6 +119,19 @@ def holder_text(holder: dict) -> str:
     if holder["server"]:
         return holder["server"]
     return holder["program"] + (f" from {holder['folder']}" if holder["folder"] else "")
+
+
+def server_up(server_id: str) -> bool:
+    try:
+        servers = load_servers()
+    except HTTPException:
+        return last_up.get(server_id, False)
+    server = next((s for s in servers if s["id"] == server_id), None)
+    last_up[server_id] = server is not None and server_status(server, servers, look(servers))["running"]
+    return last_up[server_id]
+
+
+terminals = Terminals(server_up, f"http://localhost:{PORT}/#terminals-page")
 
 
 class ServerCreate(BaseModel):
@@ -150,7 +179,6 @@ def list_servers():
 @app.post("/servers")
 def add_server(server: ServerCreate):
     server = checked(server)
-    servers = load_servers()
     new_server = {
         "id": str(uuid.uuid4()),
         "name": server.name,
@@ -158,49 +186,66 @@ def add_server(server: ServerCreate):
         "port": server.port,
         "enabled": True,
     }
-    servers.append(new_server)
-    save_servers(servers)
+    with servers_lock:
+        save_servers(load_servers() + [new_server])
     return new_server
 
 
 @app.patch("/servers/{server_id}/enabled")
 def set_enabled(server_id: str, body: EnabledUpdate):
-    servers = load_servers()
-    existing = next((s for s in servers if s["id"] == server_id), None)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="server not found")
-    existing["enabled"] = body.enabled
-    save_servers(servers)
+    with servers_lock:
+        servers = load_servers()
+        existing = next((s for s in servers if s["id"] == server_id), None)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="server not found")
+        existing["enabled"] = body.enabled
+        save_servers(servers)
     return existing
 
 
 @app.put("/servers/{server_id}")
 def update_server(server_id: str, server: ServerCreate):
     server = checked(server)
-    servers = load_servers()
-    existing = next((s for s in servers if s["id"] == server_id), None)
-    if existing is None:
-        raise HTTPException(status_code=404, detail="server not found")
-    existing["name"] = server.name
-    existing["start_script"] = server.start_script
-    existing["port"] = server.port
-    save_servers(servers)
+    with servers_lock:
+        servers = load_servers()
+        existing = next((s for s in servers if s["id"] == server_id), None)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="server not found")
+        existing["name"] = server.name
+        existing["start_script"] = server.start_script
+        existing["port"] = server.port
+        save_servers(servers)
     return existing
 
 
 @app.delete("/servers/{server_id}")
 def remove_server(server_id: str):
-    servers = load_servers()
-    filtered = [s for s in servers if s["id"] != server_id]
-    if len(filtered) == len(servers):
-        raise HTTPException(status_code=404, detail="server not found")
-    save_servers(filtered)
+    with servers_lock:
+        servers = load_servers()
+        filtered = [s for s in servers if s["id"] != server_id]
+        if len(filtered) == len(servers):
+            raise HTTPException(status_code=404, detail="server not found")
+        save_servers(filtered)
     starting.pop(server_id, None)
     return {"ok": True}
 
 
 @app.post("/servers/{server_id}/start")
 def start_server(server_id: str, options: StartOptions | None = None):
+    with changing[server_id]:  # two at once would both find it stopped
+        return start_now(server_id, options)
+
+
+def end_programs(pids: list[int], server_ids: set[str]) -> None:
+    """Ends these programs, and the terminals these servers were started in here, with whatever else runs in them. The
+    terminals first: their server's end isn't an error then."""
+    for server_id in server_ids | {terminals.server_with(pid) for pid in pids} - {None}:
+        terminals.close_server(server_id)
+    for pid in pids:
+        kill(pid)
+
+
+def start_now(server_id: str, options: StartOptions | None):
     servers = load_servers()
     server = next((s for s in servers if s["id"] == server_id), None)
     if server is None:
@@ -222,8 +267,11 @@ def start_server(server_id: str, options: StartOptions | None = None):
         if not (options and options.replace):
             raise HTTPException(status_code=409,
                                 detail=f"port {server['port']} is in use by {holder_text(status['holder'])}")
-        for holder in look(servers).holders(server["port"]):
-            kill(holder.pid)
+        ports = look(servers)
+        if os.getpid() in ports.listening.get(server["port"], ()):
+            raise HTTPException(status_code=409, detail=f"port {server['port']} is Server Manager's own")
+        end_programs([holder.pid for holder in ports.holders(server["port"])],
+                     {s["id"] for s in servers if server["port"] in own_ports(s, servers, ports)})
         deadline = time.monotonic() + FREE_WAIT
         while look(servers).holders(server["port"]) and time.monotonic() < deadline:
             time.sleep(0.5)
@@ -231,17 +279,18 @@ def start_server(server_id: str, options: StartOptions | None = None):
             raise HTTPException(status_code=409, detail=f"port {server['port']} is still in use after stopping "
                                                         f"{holder_text(status['holder'])}")
 
-    subprocess.Popen(
-        ["cmd", "/c", start_script],
-        cwd=os.path.dirname(start_script),
-        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NEW_CONSOLE,
-    )
+    terminals.start(server)
     starting[server_id] = time.monotonic() + START_WAIT
     return {"ok": True}
 
 
 @app.post("/servers/{server_id}/stop")
 def stop_server(server_id: str):
+    with changing[server_id]:
+        return stop_now(server_id)
+
+
+def stop_now(server_id: str):
     servers = load_servers()
     server = next((s for s in servers if s["id"] == server_id), None)
     if server is None:
@@ -250,6 +299,9 @@ def stop_server(server_id: str):
     starting.pop(server_id, None)
     ports = look(servers)
     status = server_status(server, servers, ports)
+    if not status["running"] and terminals.working(server_id):  # still starting, or what's left of it
+        terminals.close_server(server_id)
+        return {"ok": True}
     if not status["running"]:
         if status["state"] == "port_taken":
             raise HTTPException(status_code=409, detail=f"not running: port {server['port']} is in use by "
@@ -258,11 +310,7 @@ def stop_server(server_id: str):
 
     # Only this server's own programs, on whichever ports they listen
     pids = sorted({pid for pids in own_ports(server, servers, ports).values() for pid in pids})
-    windows = {w.pid for pid in pids if (w := leftover_window(ports.holder(pid).chain, ports.processes))}
-    for pid in pids:
-        kill(pid)
-    for pid in windows:  # and the console window it ran in, which would stay open (cmd /k). Only the window's cmd:
-        kill(pid, tree=False)  # anything else still running in it keeps running, and keeps the window open
+    end_programs(pids, {server_id})
 
     # Check it really stopped: a few seconds later, none of it listens any more
     time.sleep(STOP_CHECK)
@@ -273,6 +321,43 @@ def stop_server(server_id: str):
     return {"ok": True}
 
 
+@app.get("/terminals")
+def list_terminals():
+    return terminals.overview()
+
+
+@app.post("/terminals/hide-all")
+def hide_all_terminals():
+    return {"ok": True, "left": terminals.hide_all()}
+
+
+def terminal_done(done: bool | None, problem: str = "") -> dict:
+    if done is None:
+        raise HTTPException(status_code=404, detail="that terminal is closed already")
+    if not done:
+        raise HTTPException(status_code=409, detail=problem)
+    return {"ok": True}
+
+
+@app.post("/terminals/{terminal_id}/show")
+def show_terminal(terminal_id: str):
+    return terminal_done(terminals.show(terminal_id), "it has no window to show")
+
+
+@app.post("/terminals/{terminal_id}/hide")
+def hide_terminal(terminal_id: str):
+    return terminal_done(terminals.hide(terminal_id), "its window can't be hidden: another terminal is a tab in it")
+
+
+@app.post("/terminals/{terminal_id}/close")
+def close_terminal(terminal_id: str):
+    server_id = terminals.server_of(terminal_id)
+    done = terminal_done(terminals.close(terminal_id) or None)
+    if server_id and not terminals.working(server_id):
+        starting.pop(server_id, None)
+    return done
+
+
 @app.get("/")
 def index():
     return FileResponse(INDEX_FILE)
@@ -280,6 +365,11 @@ def index():
 
 if __name__ == "__main__":
     import uvicorn
+
+    terminals.watch()
+    # The page asks every 3 seconds: in the log, that would push out what matters
+    logging.getLogger("uvicorn.access").addFilter(
+        lambda r: not (r.args[1] == "GET" and r.args[2] in ("/servers", "/terminals") and r.args[4] == 200))
 
     # host must stay 127.0.0.1 — this API can launch/kill arbitrary local
     # processes with no authentication. Never bind to 0.0.0.0 or expose via

@@ -16,6 +16,7 @@
     --body: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   body { margin: 0; background: var(--canvas); color: var(--text); font: 14px/20px var(--body); -webkit-font-smoothing: antialiased; }
   a { color: var(--accent); text-decoration: none; }
   a:hover { text-decoration: underline; }
@@ -29,6 +30,21 @@
   h1 { font: 600 30px/36px var(--display); letter-spacing: -0.035em; margin: 0; }  /* drawn like Friday's "friday" */
   .summary { color: var(--text-2); margin: 2px 0 0; min-height: 20px; }
   .header-actions { margin-left: auto; display: flex; gap: 8px; flex-wrap: wrap; }
+
+  .tabs { display: flex; gap: 4px; margin-bottom: 16px; border-bottom: 1px solid var(--line); }
+  .tabs a { padding: 8px 12px; color: var(--text-2); border-bottom: 2px solid transparent; margin-bottom: -1px; }
+  .tabs a:hover { color: var(--text); text-decoration: none; }
+  .tabs a[aria-current] { color: var(--text); font-weight: 600; border-bottom-color: var(--accent); }
+  .count { font-weight: 400; color: var(--text-3); margin-left: 4px; }
+
+  /* ------------------------------------------------ notices: a terminal stopped with an error */
+  .notice { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; padding: 12px 12px 12px 20px; margin-bottom: 8px;
+            background: var(--bad-soft); border: 1px solid #f4c7cc; border-radius: 6px; }
+  .notice.slow { background: #fff4ce; border-color: #f2dfa0; }
+  .notice > div:first-child { flex: 1 1 320px; overflow-wrap: anywhere; }
+  .notice .where { margin-top: 0; }
+
+  .unseen { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }  /* for screen readers */
 
   /* ------------------------------------------------ buttons */
   button, .button { font: inherit; color: var(--text); background: var(--surface-2); border: 1px solid var(--line);
@@ -64,12 +80,14 @@
   .light { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex: none; }
   .light.running { background: var(--ok); box-shadow: 0 0 0 3px rgba(3, 120, 124, .16); }
   .light.starting { background: var(--text-3); box-shadow: 0 0 0 3px rgba(138, 138, 138, .18); animation: pulse 1.4s ease-in-out infinite; }
+  .light.failed { background: var(--bad); box-shadow: 0 0 0 3px rgba(196, 43, 28, .16); }
   .light.taken { background: #d18a00; box-shadow: 0 0 0 3px rgba(209, 138, 0, .16); }
   @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(138, 138, 138, .1); } }
   .name { font-weight: 600; overflow-wrap: anywhere; }
   .tag { margin-left: 8px; font-size: 12px; font-weight: 400; color: var(--text-3); white-space: nowrap; }
   .where { color: var(--text-2); font-size: 12px; line-height: 16px; margin-top: 2px; overflow-wrap: anywhere; }
   .where.warn { color: var(--warn); }
+  .where.bad { color: var(--bad); }
   .actions { display: flex; gap: 8px; align-items: center; justify-content: flex-end; }
   .actions .main { min-width: 72px; }
   .more { position: relative; }
@@ -92,8 +110,9 @@
   @media (max-width: 640px) {
     main { padding: 24px 16px 64px; }
     .header-actions { margin-left: 0; }
+    .notice .actions { padding-left: 0; }
     .server { grid-template-columns: 1fr; gap: 10px; }
-    .actions { justify-content: flex-start; padding-left: 22px; }
+    .actions { justify-content: flex-start; padding-left: 22px; flex-wrap: wrap; }
     .fields { grid-template-columns: 1fr; }
   }
   @media (prefers-reduced-motion: reduce) { .light.starting { animation: none; } * { transition: none !important; } }
@@ -112,14 +131,26 @@
   <header>
     <div><h1>Server Manager</h1><p class="summary" id="summary"></p></div>
     <div class="header-actions">
-      <button id="start-all">Start all</button>
-      <button id="stop-all">Stop all</button>
+      <!-- the voice assistant that runs these servers by voice: its own control panel -->
+      <a class="button" href="http://127.0.0.1:8769/" target="_blank" rel="noopener" title="Friday's control panel"><svg class="icon" aria-hidden="true"><use href="#i-open"/></svg>Friday</a>
+      <button id="start-all" data-view="servers">Start all</button>
+      <button id="stop-all" data-view="servers">Stop all</button>
+      <button id="hide-all" data-view="terminals" hidden>Hide all</button>
     </div>
   </header>
 
-  <div class="list" id="servers"></div>
+  <nav class="tabs" aria-label="Pages">
+    <a href="#servers-page" id="tab-servers">Servers</a>
+    <a href="#terminals-page" id="tab-terminals">Terminals<span class="count" id="terminal-count"></span></a>
+  </nav>
 
-  <form id="add-form" class="panel" autocomplete="off">
+  <div id="notices"></div>
+  <div id="announce" class="unseen" role="status" aria-live="polite"></div>
+
+  <div class="list" id="servers" data-view="servers"></div>
+  <div class="list" id="terminals" data-view="terminals" hidden></div>
+
+  <form id="add-form" class="panel" autocomplete="off" data-view="servers">
     <h2>Add a server</h2>
     <div class="fields">
       <label>Name<input name="name" required placeholder="my-app"></label>
@@ -135,11 +166,21 @@
 const $ = (id) => document.getElementById(id);
 const listEl = $('servers');
 let servers = [];
+let terminals = [];     // those Server Manager started servers in
+let closingId = null;   // the terminal asking "Close …?"
+const closing = new Set();  // terminals being closed
+const closed = new Set();   // and those that are: an answer that was already on its way can still list them
+const announced = new Set();  // the notices read out
+let asked = 0;          // refreshes sent
+let drawnAnswer = 0;    // the newest one drawn: a slower, older answer is dropped
 let pending = {};      // id -> 'start' | 'stop' | 'remove' while that request runs
 let editingId = null;  // the server showing its edit form
 let menuId = null;     // the server whose ⋯ menu is open
 let confirmId = null;  // the server asking "Remove …?"
 let focusNext = null;  // what to focus once the list is drawn again
+let trouble = null;    // why the list can't be had, when Server Manager says so
+let pressing = false;
+let released = null;   // resolves when the mouse button is let go
 let answering = null;  // false once a refresh failed
 let lastDrawn = '';
 let toastTimer = null;
@@ -183,11 +224,21 @@ function where(s) {
   const port = Number(s.port);
   if (s.state === 'running') return [`Running on ${link(port)}`, false];
   if (s.state === 'other_port') return [`Running on ${link(openPort(s))} instead of ${port}`, true];
-  if (s.state === 'starting') return [`Starting on port ${port}…`, false];
+  if (s.state === 'starting') {
+    return terminals.some((t) => t.server_id === s.id && t.slow)
+      ? [`Still starting: nothing answers on port ${port} yet`, true] : [`Starting on port ${port}…`, false];
+  }
   if (s.state === 'port_taken') {
     const h = s.holder;
     const who = h ? (h.server || h.program + (h.folder ? ` from ${h.folder}` : '')) : 'another program';
     return [`Port ${port} is in use by ${esc(who)}`, true];
+  }
+  if (terminals.some((t) => t.server_id === s.id && t.state === 'error' && waits(t))) {
+    return [`Stopped, or its start.bat is waiting for a key. Uses port ${port}`, true];
+  }
+  if (failed(s.id)) return [`Stopped with an error, uses port ${port}`, true];
+  if (terminals.some((t) => t.server_id === s.id && !t.idle)) {
+    return [`Nothing answers on port ${port}, but <a href="#terminals-page">its terminal</a> is still busy`, true];
   }
   return [`Stopped, uses port ${port}`, false];
 }
@@ -195,13 +246,14 @@ function where(s) {
 function light(s, busy) {
   if (busy === 'start' || s.state === 'starting') return 'starting';
   if (s.running) return 'running';
+  if (s.state === 'stopped' && failed(s.id)) return 'failed';
   return s.state === 'port_taken' ? 'taken' : '';
 }
 
 // One button for what makes sense now: Start, Stop, or what it's busy doing
 function mainButton(s, busy) {
   if (busy) return `<button class="main" disabled>${{ start: 'Starting…', stop: 'Stopping…', remove: 'Removing…' }[busy]}</button>`;
-  if (s.running) return `<button class="main" data-act="stop">Stop</button>`;
+  if (canStop(s)) return `<button class="main" data-act="stop">Stop</button>`;
   if (s.state === 'starting') return `<button class="main" disabled>Starting…</button>`;
   return `<button class="main primary" data-act="start">Start</button>`;
 }
@@ -259,37 +311,223 @@ function row(s) {
 }
 
 function render() {
-  if (editingId !== null && listEl.querySelector('.editing')) return;  // don't wipe what's being typed
-  const drawn = JSON.stringify([servers, pending, editingId, menuId, confirmId, answering]);
+  const drawn = JSON.stringify([servers, pending, editingId, menuId, confirmId, answering, trouble,
+    terminals.map((t) => [t.server_id, t.state, t.slow, t.idle, t.exit_code, t.has_window])]);
   if (drawn !== lastDrawn) {  // unchanged: leave the page (and where you are on it) as it is
     lastDrawn = drawn;
     const up = servers.filter((s) => s.running).length;
-    $('summary').textContent = answering === false ? "Server Manager isn't answering"
+    $('summary').textContent = answering === false ? trouble || "Server Manager isn't answering"
       : answering === null ? '' : servers.length ? `${up} of ${servers.length} running` : 'No servers yet';
     $('start-all').disabled = !servers.some(canStart);
-    $('stop-all').disabled = !servers.some((s) => s.running && !pending[s.id]);
+    $('stop-all').disabled = !servers.some((s) => canStop(s) && !pending[s.id]);
     if (answering && !servers.length) {
       listEl.innerHTML = '<div class="empty">No servers yet. Add one below, or ask Friday to.</div>';
     } else {
-      listEl.replaceChildren(...servers.map(row));
+      keepFocus(listEl, () => drawRows());
     }
   }
   if (focusNext) { listEl.querySelector(focusNext)?.focus(); focusNext = null; }
 }
 
+function drawRows() {
+  const form = listEl.querySelector('.editing');
+  const at = servers.findIndex((s) => s.id === editingId);
+  if (!form || at < 0 || form.dataset.id !== editingId) return listEl.replaceChildren(...servers.map(row));
+  for (const el of [...listEl.children]) if (el !== form) el.remove();  // not the form: it's being typed in
+  form.before(...servers.slice(0, at).map(row));
+  form.after(...servers.slice(at + 1).map(row));
+}
+
+// Draws again, then puts the focus back on the same button of the same row (or another one of that row)
+function keepFocus(container, drawAgain) {
+  const active = container.contains(document.activeElement) ? document.activeElement : null;
+  const id = active?.closest('[data-id]')?.dataset.id;
+  const { act, term } = active?.dataset || {};
+  drawAgain();
+  if (!id || document.activeElement === active) return;
+  const again = container.querySelector(`[data-id="${CSS.escape(id)}"]`);
+  const same = act ? `[data-act="${act}"]` : term ? `[data-term="${term}"]` : null;
+  ((same && again?.querySelector(`${same}:not(:disabled)`)) || again?.querySelector('button:not(:disabled)'))?.focus();
+}
+
+// Running, or still starting in a terminal that can be closed
+const canStop = (s) => s.running || (s.state === 'starting' && terminals.some((t) => t.server_id === s.id && t.state === 'in_use'));
 const canStart = (s) => s.enabled && !s.running && s.state !== 'starting' && !pending[s.id];
 const rowSelector = (id) => `.server[data-id="${CSS.escape(id)}"]`;
 
-async function refresh() {
-  try {
-    const res = await fetch('/servers');
-    if (!res.ok) throw new Error(res.status);
-    servers = await res.json();
-    answering = true;
-  } catch (e) {
-    answering = false;
+// ------------------------------------------------ the Terminals page, and the notices above both pages
+const failed = (serverId) => terminals.some((t) => t.server_id === serverId && t.state === 'error');
+const terminalName = (t) => esc(byId(t.server_id)?.name || t.server);
+
+function clock(seconds) {  // "19:07", or "21 Dec, 19:07" on another day
+  const d = new Date(seconds * 1000);
+  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return d.toDateString() === new Date().toDateString() ? time
+    : `${d.toLocaleDateString([], { day: 'numeric', month: 'short' })}, ${time}`;
+}
+
+function timeLeft(seconds) {
+  const minutes = Math.max(1, Math.round((seconds - Date.now() / 1000) / 60));
+  return minutes < 60 ? `${minutes} min` : `${Math.round(minutes / 60)} h`;
+}
+
+// Without an error code, its start.bat may only be asking something
+const waits = (t) => !t.exit_code && t.has_window && !t.second_window;
+const errorText = (t) => `topped${waits(t) ? ', or is waiting for a key, since' : ' with an error at'} ${clock(t.stopped_at)}${t.exit_code ? ` (code ${Number(t.exit_code)})` : ''}`;
+
+function notice(t) {
+  const busy = closing.has(t.id);
+  if (t.state !== 'error') {
+    return `<div class="notice slow" data-id="${esc(t.id)}"><div><b>${terminalName(t)}</b> hasn't started yet.
+      <div class="where">Nothing answers on port ${Number(t.port)}. Its terminal may say why.</div></div>
+      <div class="actions">${t.has_window ? '<button data-term="show">Show terminal</button>' : ''}</div></div>`;
   }
+  const what = byId(t.server_id)?.running ? `A window of <b>${terminalName(t)}</b>` : `<b>${terminalName(t)}</b>`;
+  const more = t.has_window ? `Its terminal has the details, and closes by itself in ${timeLeft(t.erase_at)}.`
+    : `Its terminal is gone. This notice goes away in ${timeLeft(t.erase_at)}.`;
+  return `<div class="notice" data-id="${esc(t.id)}"><div>${what} s${errorText(t)}.<div class="where">${more}</div></div>
+    <div class="actions">${t.has_window ? '<button data-term="show">Show terminal</button>' : ''}
+      <button data-term="close-now" ${busy ? 'disabled' : ''}>${busy ? 'Closing…' : t.has_window ? 'Close terminal' : 'Dismiss'}</button></div></div>`;
+}
+
+function terminalRow(t) {
+  const error = t.state === 'error';
+  const busy = closing.has(t.id);
+  if (closingId === t.id && !error) {
+    return `<div class="server confirm" data-id="${esc(t.id)}">
+      <div class="who"><span class="light running"></span><div>Close this terminal of <b>${terminalName(t)}</b>? What runs in it stops.</div></div>
+      <div class="actions"><button class="danger" data-term="close-now">Close</button><button data-term="cancel-close">Cancel</button></div></div>`;
+  }
+  const shown = !t.has_window ? 'no window' : t.visible ? 'showing' : 'hidden';
+  const text = error ? `S${errorText(t)}, ${t.has_window ? 'closes' : 'goes away'} in ${timeLeft(t.erase_at)} · ${shown}`
+    : `${t.idle ? 'Waiting' : 'In use'} since ${clock(t.started_at)} · ${shown}`;
+  return `<div class="server" data-id="${esc(t.id)}">
+    <div class="who"><span class="light ${error ? 'failed' : 'running'}"></span>
+      <div><div class="name">${terminalName(t)}${t.second_window ? `<span class="tag">${esc((t.title || 'Opened by its start.bat').slice(0, 60))}</span>` : ''}</div>
+        <div class="where${error ? ' bad' : ''}">${text}</div></div></div>
+    <div class="actions">
+      ${t.has_window ? `<button class="main" data-term="show" aria-label="${t.visible ? 'Bring to front' : 'Show'}: ${terminalName(t)}">${t.visible ? 'Bring to front' : 'Show'}</button>` : ''}
+      ${t.visible ? `<button class="main" data-term="hide" aria-label="Hide ${terminalName(t)}">Hide</button>` : ''}
+      <button class="main" data-term="${error ? 'close-now' : 'ask-close'}" ${busy ? 'disabled' : ''}
+              aria-label="Close ${terminalName(t)}">${busy ? 'Closing…' : t.has_window || !error ? 'Close' : 'Dismiss'}</button>
+    </div></div>`;
+}
+
+const drawnHtml = {};
+function draw(id, html) {  // unchanged: leave it, and the button in focus, as it is
+  if (drawnHtml[id] === html) return;
+  drawnHtml[id] = html;
+  keepFocus($(id), () => { $(id).innerHTML = html; });
+}
+
+function renderTerminals() {
+  const errors = terminals.filter((t) => t.state === 'error');
+  if (!terminals.some((t) => t.id === closingId && t.state !== 'error')) closingId = null;
+  const notices = [...errors, ...terminals.filter((t) => t.slow && t.state !== 'error')];
+  draw('notices', notices.map(notice).join(''));
+  const fresh = notices.filter((t) => !announced.has(t.id + t.state));
+  if (fresh.length) {
+    $('announce').textContent = fresh.map((t) => `${byId(t.server_id)?.name || t.server} ${t.state === 'error' ? 'stopped with an error' : "hasn't started yet"}.`).join(' ');
+    for (const t of fresh) announced.add(t.id + t.state);
+  }
+  draw('terminals', terminals.map(terminalRow).join('')
+    || '<div class="empty">No terminals open. When you start a server here, its terminal runs hidden and shows up on this page.</div>');
+  $('terminal-count').textContent = terminals.length || '';
+  $('hide-all').disabled = !terminals.some((t) => t.visible);
+  document.title = `${errors.length ? `(${errors.length}) ` : ''}Server Manager`;
+}
+
+function showView() {
+  closingId = null;
+  const view = location.hash === '#terminals-page' ? 'terminals' : 'servers';
+  for (const el of document.querySelectorAll('[data-view]')) el.hidden = el.dataset.view !== view;
+  for (const name of ['servers', 'terminals']) {
+    if (name === view) $(`tab-${name}`).setAttribute('aria-current', 'page');
+    else $(`tab-${name}`).removeAttribute('aria-current');
+  }
+  renderTerminals();
+}
+
+async function terminalAction(path) {
+  try {
+    const res = await fetch(path, { method: 'POST' });
+    if (!res.ok) await problem(res, "Couldn't do that");
+    else if ((await res.json()).left) toast("Some can't be hidden: another terminal is a tab in their window.");
+  } catch (e) {
+    toast("Server Manager isn't answering.");
+  }
+  await new Promise((done) => setTimeout(done, 150));  // the window shows or hides a moment later
+  refresh();
+}
+
+document.querySelector('main').addEventListener('click', (e) => {
+  const button = e.target.closest('[data-term]');
+  if (!button || again(e)) return;
+  const id = button.closest('[data-id]').dataset.id;
+  const action = button.dataset.term;
+  if (action === 'ask-close' || action === 'cancel-close') {
+    closingId = action === 'ask-close' ? id : null;
+    renderTerminals();
+    $('terminals').querySelector(`[data-id="${CSS.escape(id)}"] [data-term="${closingId ? 'cancel-close' : 'ask-close'}"]`)?.focus();
+    return;
+  }
+  closingId = null;
+  if (action === 'close-now') closeTerminal(id);
+  else terminalAction(`/terminals/${id}/${action}`);
+});
+
+$('hide-all').addEventListener('click', () => terminalAction('/terminals/hide-all'));
+window.addEventListener('hashchange', showView);
+showView();
+
+async function closeTerminal(id) {
+  closing.add(id);
+  renderTerminals();
+  try {
+    const res = await fetch(`/terminals/${id}/close`, { method: 'POST' });
+    if (res.ok || res.status === 404) closed.add(id);
+    else await problem(res, "Couldn't close it");
+  } catch (e) {
+    toast("Server Manager isn't answering.");
+  }
+  closing.delete(id);
+  terminals = terminals.filter((t) => !closed.has(t.id));
+  renderTerminals();
+  refresh();
+}
+
+async function refresh() {
+  const number = ++asked;
+  let answer = null;
+  let list = null;
+  let reason = null;
+  try {
+    const other = fetch('/terminals').then((res) => (res.ok ? res.json() : null)).catch(() => null);
+    const res = await fetch('/servers');
+    if (!res.ok) {
+      reason = (await res.json()).detail;
+      throw new Error(reason);
+    }
+    [answer, list] = [await res.json(), await other];
+  } catch (e) { }
+  if (pressing) await released;  // a button redrawn between press and release misses its click
+  if (number < drawnAnswer) return;
+  trouble = reason;
+  drawnAnswer = number;
+  answering = answer !== null;
+  if (answer) servers = answer;
+  if (list) terminals = list.filter((t) => !closed.has(t.id));
   render();
+  renderTerminals();
+}
+
+async function send(path, options) {  // null when Server Manager doesn't answer
+  try {
+    return await fetch(path, options);
+  } catch (e) {
+    toast("Server Manager isn't answering.");
+    return null;
+  }
 }
 
 async function saveEdit(id, form) {
@@ -298,11 +536,12 @@ async function saveEdit(id, form) {
     start_script: form.elements.start_script.value,
     port: parseInt(form.elements.port.value, 10),
   };
-  const res = await fetch(`/servers/${id}`, {
+  const res = await send(`/servers/${id}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  if (!res) return;
   if (!res.ok) return problem(res, "Couldn't save the changes");
   editingId = null;
   await refresh();
@@ -312,15 +551,15 @@ async function setEnabled(id, enabled) {
   const s = byId(id);
   if (s) s.enabled = enabled;
   render();
-  const res = await fetch(`/servers/${id}/enabled`, {
+  const res = await send(`/servers/${id}/enabled`, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ enabled }),
   });
-  if (!res.ok) {
-    await problem(res, "Couldn't change that");
-    refresh();
-  }
+  if (res?.ok) return;
+  if (res) await problem(res, "Couldn't change that");
+  else if (byId(id)) byId(id).enabled = !enabled;
+  refresh();
 }
 
 async function withPending(id, action, fn) {
@@ -362,7 +601,19 @@ const ACTIONS = {
   'cancel-edit': (id) => { editingId = null; focusNext = `${rowSelector(id)} [data-act="menu"]`; render(); },
 };
 
+document.addEventListener('pointerdown', () => {
+  pressing = true;
+  released = new Promise((done) => {
+    const end = () => { pressing = false; setTimeout(done); };  // after the click itself
+    for (const type of ['pointerup', 'pointercancel', 'blur']) window.addEventListener(type, end, { once: true });
+  });
+});
+
+// The second click of a double click does nothing: what's under it can have changed since the first
+const again = (e) => e.detail > 1;
+
 listEl.addEventListener('click', (e) => {
+  if (again(e)) return;
   const button = e.target.closest('[data-act]');
   if (button) ACTIONS[button.dataset.act]?.(button.closest('.server').dataset.id);
 });
@@ -383,6 +634,12 @@ document.addEventListener('keydown', (e) => {
     menuId = null;
     render();
   } else if (confirmId !== null) ACTIONS['cancel-remove'](confirmId);
+  else if (closingId !== null) {
+    const id = closingId;
+    closingId = null;
+    renderTerminals();
+    $('terminals').querySelector(`[data-id="${CSS.escape(id)}"] [data-term="ask-close"]`)?.focus();
+  }
   else if (editingId !== null) ACTIONS['cancel-edit'](editingId);
 });
 
@@ -392,7 +649,7 @@ $('start-all').addEventListener('click', () => {
 });
 
 $('stop-all').addEventListener('click', () => {
-  for (const s of servers) if (s.running && !pending[s.id]) stopServer(s.id);
+  for (const s of servers) if (canStop(s) && !pending[s.id]) stopServer(s.id);
 });
 
 $('add-form').addEventListener('submit', async (e) => {
@@ -403,11 +660,12 @@ $('add-form').addEventListener('submit', async (e) => {
     start_script: form.elements.start_script.value,
     port: parseInt(form.elements.port.value, 10),
   };
-  const res = await fetch('/servers', {
+  const res = await send('/servers', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   });
+  if (!res) return;
   if (!res.ok) return problem(res, "Couldn't add it");
   form.reset();
   toast(`Added ${body.name}.`);
