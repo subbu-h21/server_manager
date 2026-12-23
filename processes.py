@@ -52,6 +52,18 @@ class PROCESS_BASIC_INFORMATION(ctypes.Structure):
                 ("InheritedFromUniqueProcessId", ctypes.c_void_p)]
 
 
+class IP_ADDR_STRING(ctypes.Structure):
+    _fields_ = [("Next", ctypes.c_void_p), ("IpAddress", ctypes.c_char * 16), ("IpMask", ctypes.c_char * 16),
+                ("Context", wt.DWORD)]
+
+
+class IP_ADAPTER_INFO(ctypes.Structure):  # up to what's needed here
+    _fields_ = [("Next", ctypes.c_void_p), ("ComboIndex", wt.DWORD), ("AdapterName", ctypes.c_char * 260),
+                ("Description", ctypes.c_char * 132), ("AddressLength", wt.UINT), ("Address", ctypes.c_ubyte * 8),
+                ("Index", wt.DWORD), ("Type", wt.UINT), ("DhcpEnabled", wt.UINT), ("CurrentIpAddress", ctypes.c_void_p),
+                ("IpAddressList", IP_ADDR_STRING), ("GatewayList", IP_ADDR_STRING)]
+
+
 class MIB_TCPROW_OWNER_PID(ctypes.Structure):
     _fields_ = [("dwState", wt.DWORD), ("dwLocalAddr", wt.DWORD), ("dwLocalPort", wt.DWORD),
                 ("dwRemoteAddr", wt.DWORD), ("dwRemotePort", wt.DWORD), ("dwOwningPid", wt.DWORD)]
@@ -223,9 +235,9 @@ def write_json(path: Path, data) -> None:
             time.sleep(0.05)
 
 
-def listeners() -> dict[int, set[int]]:
-    """port -> process IDs listening on it (IPv4 and IPv6, every address)."""
-    ports: dict[int, set[int]] = {}
+def _listening() -> list[tuple[str, int, int]]:
+    """(address, port, process ID) of everything that listens, IPv4 and IPv6."""
+    found = []
     for family, row_type in ((AF_INET, MIB_TCPROW_OWNER_PID), (AF_INET6, MIB_TCP6ROW_OWNER_PID)):
         size = wt.DWORD(0)
         iphlpapi.GetExtendedTcpTable(None, ctypes.byref(size), False, family, TCP_TABLE_OWNER_PID_LISTENER, 0)
@@ -241,8 +253,44 @@ def listeners() -> dict[int, set[int]]:
         count = wt.DWORD.from_buffer(buffer).value
         rows = (row_type * count).from_buffer(buffer, ctypes.sizeof(wt.DWORD))  # after dwNumEntries
         for row in rows:
-            ports.setdefault(socket.ntohs(row.dwLocalPort & 0xFFFF), set()).add(row.dwOwningPid)
+            address = bytes(row.ucLocalAddr) if family == AF_INET6 else row.dwLocalAddr.to_bytes(4, "little")
+            found.append((socket.inet_ntop(family, address), socket.ntohs(row.dwLocalPort & 0xFFFF), row.dwOwningPid))
+    return found
+
+
+def listeners() -> dict[int, set[int]]:
+    """port -> process IDs listening on it (IPv4 and IPv6, every address)."""
+    ports: dict[int, set[int]] = {}
+    for _, port, pid in _listening():
+        ports.setdefault(port, set()).add(pid)
     return ports
+
+
+def way_to(port: int, pids: list[int]) -> str | None:
+    """The address on this PC that leads to these processes. Another program can have the same port on the other one."""
+    here = [(address, pid) for address, on, pid in _listening() if on == port]
+    for exact, every in (("127.0.0.1", "0.0.0.0"), ("::1", "::")):
+        there = [pid for address, pid in here if address == exact] or [pid for address, pid in here if address == every]
+        if there and all(pid in pids for pid in there):
+            return exact
+    return None
+
+
+def network_adapters() -> list[tuple[int, str, bool]]:
+    """(kind, IPv4 address, whether it leads on to a router) of each network adapter in use. See ETHERNET and WIFI."""
+    size = wt.ULONG(32 * 1024)
+    buffer = ctypes.create_string_buffer(size.value)
+    if iphlpapi.GetAdaptersInfo(buffer, ctypes.byref(size)) != 0:
+        return []
+    found = []
+    adapter = ctypes.cast(buffer, ctypes.POINTER(IP_ADAPTER_INFO))
+    while adapter:
+        info = adapter.contents
+        address = info.IpAddressList.IpAddress.decode("ascii", "replace")
+        if address != "0.0.0.0":
+            found.append((info.Type, address, info.GatewayList.IpAddress not in (b"", b"0.0.0.0")))
+        adapter = ctypes.cast(info.Next, ctypes.POINTER(IP_ADAPTER_INFO))
+    return found
 
 
 def snapshot() -> dict[int, Process]:

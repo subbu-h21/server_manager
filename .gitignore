@@ -3,6 +3,9 @@ __pycache__/
 *.pyc
 servers.json
 servers.tmp
+friends.json
+friends.tmp
+friends.damaged.json
 server.log*
 terminals.json
 terminals.tmp

@@ -41,6 +41,9 @@
   .notice { display: flex; align-items: center; gap: 12px 16px; flex-wrap: wrap; padding: 12px 12px 12px 20px; margin-bottom: 8px;
             background: var(--bad-soft); border: 1px solid #f4c7cc; border-radius: 6px; }
   .notice.slow { background: #fff4ce; border-color: #f2dfa0; }
+  .notice.share { background: #eaf3fb; border-color: #c5dcf0; }
+  .notice.share .code { flex: 0 0 100%; }
+  .notice.share img { display: block; width: 200px; height: 200px; border-radius: 6px; margin: 4px 0 8px; }
   .notice > div:first-child { flex: 1 1 320px; overflow-wrap: anywhere; }
   .notice .where { margin-top: 0; }
 
@@ -99,6 +102,11 @@
   .menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
   .check { width: 16px; display: inline-flex; color: var(--accent); }
   .server.confirm { background: var(--bad-soft); border-color: #f4c7cc; }
+  .server.asks { background: #fff4ce; border-color: #f2dfa0; }
+  .count.new { margin-left: 6px; padding: 1px 7px; border-radius: 9px; background: var(--accent); color: #fff; font-size: 12px; font-weight: 600; }
+  .choices { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 2px 16px; margin: 12px 0 0; padding: 0; border: 0; }
+  .choices label { display: flex; align-items: center; gap: 10px; min-height: 32px; font: inherit; color: var(--text); cursor: pointer; overflow-wrap: anywhere; }
+  .choices input { width: 16px; height: 16px; min-height: 0; padding: 0; margin: 0; accent-color: var(--accent); flex: none; }
   .server.editing { display: block; padding: 16px 20px 18px; }
   .empty { padding: 28px 20px; background: var(--surface); border: 1px solid var(--line); border-radius: 6px; color: var(--text-2); }
 
@@ -124,6 +132,7 @@
   <symbol id="i-edit" viewBox="0 0 16 16"><path d="M10.5 2.5l3 3L6 13H3v-3z"/></symbol>
   <symbol id="i-trash" viewBox="0 0 16 16"><path d="M2.5 4h11M6 4V2.5h4V4M4 4l.7 9.5h6.6L12 4"/></symbol>
   <symbol id="i-open" viewBox="0 0 16 16"><path d="M9 2.5h4.5V7M13.5 2.5L7 9M11.5 9.5v4h-9v-9h4"/></symbol>
+  <symbol id="i-wifi" viewBox="0 0 16 16"><path d="M1.5 6.2a9.3 9.3 0 0 1 13 0M3.8 8.7a6 6 0 0 1 8.4 0M6.1 11.1a2.7 2.7 0 0 1 3.8 0"/><circle cx="8" cy="13.2" r=".5"/></symbol>
   <symbol id="i-check" viewBox="0 0 16 16"><path d="M3 8.5l3 3 7-7"/></symbol>
 </svg>
 
@@ -142,13 +151,16 @@
   <nav class="tabs" aria-label="Pages">
     <a href="#servers-page" id="tab-servers">Servers</a>
     <a href="#terminals-page" id="tab-terminals">Terminals<span class="count" id="terminal-count"></span></a>
+    <a href="#friends-page" id="tab-friends">Friends<span class="count" id="friend-count"></span></a>
   </nav>
 
   <div id="notices"></div>
   <div id="announce" class="unseen" role="status" aria-live="polite"></div>
 
+  <div id="sharing" data-view="friends" hidden></div>
   <div class="list" id="servers" data-view="servers"></div>
   <div class="list" id="terminals" data-view="terminals" hidden></div>
+  <div class="list" id="friends" data-view="friends" hidden></div>
 
   <form id="add-form" class="panel" autocomplete="off" data-view="servers">
     <h2>Add a server</h2>
@@ -177,6 +189,10 @@ let pending = {};      // id -> 'start' | 'stop' | 'remove' while that request r
 let editingId = null;  // the server showing its edit form
 let menuId = null;     // the server whose ⋯ menu is open
 let confirmId = null;  // the server asking "Remove …?"
+let sharing = null;    // whether other devices can sign in, and who the friends are (null when it can't be had)
+let choosing = null;   // { id, servers }: the friend whose servers are being picked, and those ticked
+let removingId = null; // the friend asking "Remove …?"
+let codeShown = false;
 let focusNext = null;  // what to focus once the list is drawn again
 let trouble = null;    // why the list can't be had, when Server Manager says so
 let pressing = false;
@@ -291,7 +307,7 @@ function row(s) {
   const open = menuId === s.id;
   el.innerHTML = `
     <div class="who"><span class="light ${light(s, busy)}"></span>
-      <div><div class="name">${esc(s.name)}${s.enabled ? '' : '<span class="tag">Not in Start all</span>'}</div>
+      <div><div class="name">${esc(s.name)}${sharedWith(s)}${s.enabled ? '' : '<span class="tag">Not in Start all</span>'}</div>
         <div class="where${warn ? ' warn' : ''}">${text}</div></div></div>
     <div class="actions">
       ${s.running && !busy ? `<a class="button" href="http://localhost:${Number(openPort(s))}/" target="_blank" rel="noopener">${icon('open')}Open</a>` : ''}
@@ -302,6 +318,7 @@ function row(s) {
         ${open ? `<div class="menu" role="menu">
           <button role="menuitem" data-act="edit">${icon('edit')}Edit</button>
           <button role="menuitemcheckbox" aria-checked="${!!s.enabled}" data-act="start-all-toggle"><span class="check">${s.enabled ? icon('check') : ''}</span>Include in Start all</button>
+          <button role="menuitem" data-act="friends">${icon('wifi')}Share with friends</button>
           <hr>
           <button role="menuitem" class="remove" data-act="ask-remove">${icon('trash')}Remove</button>
         </div>` : ''}
@@ -312,7 +329,7 @@ function row(s) {
 
 function render() {
   const drawn = JSON.stringify([servers, pending, editingId, menuId, confirmId, answering, trouble,
-    terminals.map((t) => [t.server_id, t.state, t.slow, t.idle, t.exit_code, t.has_window])]);
+    terminals.map((t) => [t.server_id, t.state, t.slow, t.idle, t.exit_code, t.has_window]), sharing?.on, sharing?.friends.map((f) => [f.name, f.approved, f.servers])]);
   if (drawn !== lastDrawn) {  // unchanged: leave the page (and where you are on it) as it is
     lastDrawn = drawn;
     const up = servers.filter((s) => s.running).length;
@@ -342,11 +359,11 @@ function drawRows() {
 function keepFocus(container, drawAgain) {
   const active = container.contains(document.activeElement) ? document.activeElement : null;
   const id = active?.closest('[data-id]')?.dataset.id;
-  const { act, term } = active?.dataset || {};
+  const { act, term, friend } = active?.dataset || {};
   drawAgain();
   if (!id || document.activeElement === active) return;
   const again = container.querySelector(`[data-id="${CSS.escape(id)}"]`);
-  const same = act ? `[data-act="${act}"]` : term ? `[data-term="${term}"]` : null;
+  const same = act ? `[data-act="${act}"]` : term ? `[data-term="${term}"]` : friend ? `[data-friend="${CSS.escape(friend)}"]` : null;
   ((same && again?.querySelector(`${same}:not(:disabled)`)) || again?.querySelector('button:not(:disabled)'))?.focus();
 }
 
@@ -437,11 +454,124 @@ function renderTerminals() {
   document.title = `${errors.length ? `(${errors.length}) ` : ''}Server Manager`;
 }
 
+// ------------------------------------------------ the Friends page
+function sharedWith(s) {
+  const who = sharing?.on ? sharing.friends.filter((f) => f.approved && f.servers.includes(s.id)).map((f) => f.name) : [];
+  return who.length ? `<span class="tag">Shared with ${who.length > 2 ? `${who.length} friends` : who.map(esc).join(' and ')}</span>` : '';
+}
+
+function sharingCard() {
+  if (!sharing) return '';
+  if (sharing.problem) return `<div class="notice slow"><div>${esc(sharing.problem)}, so friends can't reach their page.</div>
+    <div class="actions"><button data-friend="off">Turn off</button></div></div>`;
+  if (!sharing.on) {
+    return `<div class="notice share"><div>Show your servers to people on the same Wi-Fi
+        <div class="where">They ask to join with a name and password. You approve them here and pick what each one can open.</div></div>
+      <div class="actions"><button class="primary" data-friend="on">Turn on</button></div></div>`;
+  }
+  const url = (address) => esc(address.replace('http://', ''));
+  const other = sharing.address_url;
+  return `<div class="notice share"><div>On their device, on the same Wi-Fi, friends open <b>${url(sharing.url)}</b>
+      <div class="where">New ones choose “Ask to join” there. This stays on, also on other networks, until you turn it off.</div></div>
+    <div class="actions">${other ? `<button data-friend="code" aria-expanded="${codeShown}">${codeShown ? 'Hide' : 'Show'} QR code</button>` : ''}
+      <button data-friend="off">Turn off</button></div>
+    ${codeShown && other ? `<div class="code"><img src="/sharing/qr.svg?${encodeURIComponent(other)}" alt="QR code for ${esc(other)}">
+      <div class="where">For phones, and for devices that can't find that name: it opens ${url(other)}</div></div>` : ''}</div>`;
+}
+
+function friendRow(f) {
+  const name = esc(f.name);
+  if (choosing?.id === f.id) {
+    return `<div class="server editing" data-id="${esc(f.id)}"><div class="name">What can ${name} open?</div>
+      <div class="where">They can do anything in these that you can, so leave out what posts to your accounts or runs commands.</div>
+      <fieldset class="choices" aria-label="Servers">${servers.map((s) => `<label><input type="checkbox" data-friend="pick-${esc(s.id)}" value="${esc(s.id)}"
+        ${choosing.servers.has(s.id) ? 'checked' : ''}>${esc(s.name)}</label>`).join('')}</fieldset>
+      <div class="form-actions"><button class="primary" data-friend="save">${f.approved ? 'Save' : 'Approve'}</button><button data-friend="cancel">Cancel</button></div></div>`;
+  }
+  if (removingId === f.id) {
+    return `<div class="server confirm" data-id="${esc(f.id)}"><div class="who"><div>Remove <b>${name}</b>? They're cut off right away, and would have to ask to join again.</div></div>
+      <div class="actions"><button class="danger" data-friend="remove">Remove</button><button data-friend="cancel">Cancel</button></div></div>`;
+  }
+  if (!f.approved) {
+    return `<div class="server asks" data-id="${esc(f.id)}"><div class="who"><div><div class="name">${name}</div>
+        <div class="where">Asks to join, since ${clock(f.asked_at)}, from ${esc(f.address)}</div></div></div>
+      <div class="actions"><button class="primary" data-friend="choose">Approve…</button><button data-friend="remove">Decline</button></div></div>`;
+  }
+  const theirs = servers.filter((s) => f.servers.includes(s.id));
+  return `<div class="server" data-id="${esc(f.id)}"><div class="who"><div>
+      <div class="name">${name}<span class="tag">${f.signed_in_at ? `Signed in ${clock(f.signed_in_at)}` : `Asked to join ${clock(f.asked_at)}`}</span></div>
+      <div class="where">${theirs.length ? `Can open ${theirs.map((s) => esc(s.name) + (!s.running ? ' (not running)' : s.ports.includes(s.port) ? '' : ' (not on its own port now, so not shown to them)')).join(', ')}` : "Can't open anything yet"}</div></div></div>
+    <div class="actions"><button data-friend="choose" aria-label="Choose servers for ${name}">Choose servers</button>
+      <button data-friend="ask-remove" aria-label="Remove ${name}">Remove</button></div></div>`;
+}
+
+function renderFriends() {
+  const people = sharing?.friends || [];
+  if (sharing && !people.some((f) => f.id === choosing?.id)) choosing = null;
+  if (!people.some((f) => f.id === removingId)) removingId = null;
+  const asking = people.filter((f) => !f.approved);
+  draw('sharing', sharingCard());
+  if (sharing) {
+    draw('friends', people.map(friendRow).join('') || (sharing.on
+      ? '<div class="empty">No friends yet. Who asks to join shows up here.</div>' : ''));
+  }
+  $('friend-count').textContent = asking.length || (people.length || '');
+  $('friend-count').classList.toggle('new', asking.length > 0);
+  const fresh = asking.filter((f) => !announced.has(f.id));
+  if (fresh.length) $('announce').textContent = fresh.map((f) => `${f.name} asks to join.`).join(' ');
+  for (const f of fresh) announced.add(f.id);
+}
+
+async function friendAction(path, options, fallback) {
+  const res = await send(path, options);
+  if (res && !res.ok) await problem(res, fallback);
+  await refresh();
+  return Boolean(res?.ok);
+}
+
+document.querySelector('main').addEventListener('click', async (e) => {
+  const button = e.target.closest('button[data-friend]');
+  if (!button || again(e)) return;
+  const action = button.dataset.friend;
+  const id = button.closest('[data-id]')?.dataset.id;
+  const focus = (what) => $('friends').querySelector(`[data-id="${CSS.escape(id)}"] ${what}`)?.focus();
+  if (action === 'code') codeShown = !codeShown;
+  else if (action === 'on' || action === 'off') {
+    await friendAction(`/sharing/${action}`, { method: 'POST' }, "Couldn't change that");
+    return;
+  } else if (action === 'choose') {
+    choosing = { id, servers: new Set(sharing.friends.find((f) => f.id === id)?.servers) };
+    removingId = null;
+  } else if (action === 'ask-remove') [removingId, choosing] = [id, null];
+  else if (action === 'cancel') removingId = choosing = null;
+  else if (action === 'save') {
+    button.disabled = true;
+    const ok = await friendAction(`/friends/${id}`, {
+      method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ servers: [...choosing.servers] }),
+    }, "Couldn't save that");
+    button.disabled = false;
+    if (ok) choosing = null;
+  } else if (action === 'remove') {
+    button.disabled = true;
+    await friendAction(`/friends/${id}`, { method: 'DELETE' }, "Couldn't remove them");
+  }
+  renderFriends();
+  if (action === 'choose') focus('input');
+  if (action === 'ask-remove') focus('[data-friend="cancel"]');
+  if (action === 'cancel' || action === 'save') focus('[data-friend="choose"]');
+});
+
+$('friends').addEventListener('change', (e) => {
+  if (!choosing || !e.target.matches('.choices input')) return;
+  choosing.servers[e.target.checked ? 'add' : 'delete'](e.target.value);
+  renderFriends();
+});
+
 function showView() {
   closingId = null;
-  const view = location.hash === '#terminals-page' ? 'terminals' : 'servers';
+  const view = { '#terminals-page': 'terminals', '#friends-page': 'friends' }[location.hash] || 'servers';
   for (const el of document.querySelectorAll('[data-view]')) el.hidden = el.dataset.view !== view;
-  for (const name of ['servers', 'terminals']) {
+  for (const name of ['servers', 'terminals', 'friends']) {
     if (name === view) $(`tab-${name}`).setAttribute('aria-current', 'page');
     else $(`tab-${name}`).removeAttribute('aria-current');
   }
@@ -501,23 +631,26 @@ async function refresh() {
   let answer = null;
   let list = null;
   let reason = null;
+  let shared = null;
   try {
+    const people = fetch('/sharing').then((r) => (r.ok ? r.json() : null)).catch(() => null);
     const other = fetch('/terminals').then((res) => (res.ok ? res.json() : null)).catch(() => null);
     const res = await fetch('/servers');
     if (!res.ok) {
       reason = (await res.json()).detail;
       throw new Error(reason);
     }
-    [answer, list] = [await res.json(), await other];
+    [answer, list, shared] = [await res.json(), await other, await people];
   } catch (e) { }
   if (pressing) await released;  // a button redrawn between press and release misses its click
   if (number < drawnAnswer) return;
   trouble = reason;
   drawnAnswer = number;
   answering = answer !== null;
-  if (answer) servers = answer;
+  if (answer) [servers, sharing] = [answer, shared];
   if (list) terminals = list.filter((t) => !closed.has(t.id));
   render();
+  renderFriends();
   renderTerminals();
 }
 
@@ -595,6 +728,7 @@ const ACTIONS = {
   menu: (id) => { menuId = menuId === id ? null : id; focusNext = menuId ? `${rowSelector(id)} .menu button` : null; render(); },
   edit: (id) => { menuId = null; editingId = id; focusNext = `${rowSelector(id)} input`; render(); },
   'start-all-toggle': (id) => { menuId = null; focusNext = `${rowSelector(id)} [data-act="menu"]`; setEnabled(id, !byId(id).enabled); },
+  friends: () => { menuId = null; render(); location.hash = '#friends-page'; },
   'ask-remove': (id) => { menuId = null; confirmId = id; focusNext = `${rowSelector(id)} [data-act="cancel-remove"]`; render(); },
   remove: (id) => { confirmId = null; removeServer(id); },
   'cancel-remove': (id) => { confirmId = null; focusNext = `${rowSelector(id)} [data-act="menu"]`; render(); },
@@ -634,6 +768,7 @@ document.addEventListener('keydown', (e) => {
     menuId = null;
     render();
   } else if (confirmId !== null) ACTIONS['cancel-remove'](confirmId);
+  else if (choosing || removingId !== null) $('friends').querySelector('[data-friend="cancel"]')?.click();
   else if (closingId !== null) {
     const id = closingId;
     closingId = null;

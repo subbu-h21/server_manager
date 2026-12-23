@@ -6,13 +6,17 @@ import time
 import uuid
 from collections import defaultdict
 from pathlib import Path
+from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 
-from processes import Holder, Ports, folder_key, kill, write_json
-from terminals import Terminals
+import qr
+from friends import Friends
+from processes import Holder, Ports, folder_key, kill, way_to, write_json
+from share import Shared, Sharing
+from terminals import Terminals, notify
 
 BASE_DIR = Path(__file__).parent
 SERVERS_FILE = BASE_DIR / "servers.json"
@@ -131,7 +135,36 @@ def server_up(server_id: str) -> bool:
     return last_up[server_id]
 
 
+def running_servers(ids: set[str]) -> tuple[list[Shared], set[int]]:
+    """Which of these run now, and where, for share.py; and the ports of all servers, which it leaves alone. Only on
+    their own port: what else runs from the folder just above it could be something never meant for others."""
+    try:
+        servers = load_servers()
+    except HTTPException as error:
+        raise LookupError(error.detail)
+    registered = {s["port"] for s in servers}
+    if not ids:
+        return [], registered
+    ports = look(servers)
+    running = []
+    for server in (s for s in servers if s["id"] in ids):
+        port = server["port"]
+        pids = own_ports(server, servers, ports).get(port)
+        address = way_to(port, pids) if pids and port != PORT else None  # never this page: it starts and stops programs
+        if address:
+            running.append(Shared(server["id"], server["name"], port, address))
+    return running, registered
+
+
+def asked_to_join(name: str) -> None:
+    threading.Thread(target=notify, daemon=True, args=(
+        f"{name} asks to join", "Click to open Server Manager and choose what they can open.",
+        f"http://localhost:{PORT}/#friends-page")).start()
+
+
 terminals = Terminals(server_up, f"http://localhost:{PORT}/#terminals-page")
+friends = Friends(BASE_DIR / "friends.json")
+sharing = Sharing(friends, running_servers, asked_to_join)
 
 
 class ServerCreate(BaseModel):
@@ -142,6 +175,10 @@ class ServerCreate(BaseModel):
 
 class EnabledUpdate(BaseModel):
     enabled: bool
+
+
+class FriendUpdate(BaseModel):
+    servers: list[str]  # the IDs of those they can open
 
 
 class StartOptions(BaseModel):
@@ -203,6 +240,43 @@ def set_enabled(server_id: str, body: EnabledUpdate):
     return existing
 
 
+@app.get("/sharing")
+def sharing_overview():
+    return sharing.overview()
+
+
+@app.post("/sharing/{state}")
+def turn_sharing(state: Literal["on", "off"]):
+    friends.turn(state == "on")
+    sharing.update()
+    return {"ok": True}
+
+
+@app.get("/sharing/qr.svg")
+def sharing_code():
+    address = sharing.overview()["address_url"]
+    if address is None:
+        raise HTTPException(status_code=404, detail="this PC isn't on a network")
+    return Response(qr.svg(address), media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+@app.put("/friends/{friend_id}")
+def update_friend(friend_id: str, body: FriendUpdate):
+    known = {s["id"] for s in load_servers()}
+    if not friends.allow(friend_id, [server_id for server_id in body.servers if server_id in known]):
+        raise HTTPException(status_code=404, detail="that friend isn't here any more")
+    sharing.update()
+    return {"ok": True}
+
+
+@app.delete("/friends/{friend_id}")
+def remove_friend(friend_id: str):
+    if not friends.remove(friend_id):
+        raise HTTPException(status_code=404, detail="that friend isn't here any more")
+    sharing.update()
+    return {"ok": True}
+
+
 @app.put("/servers/{server_id}")
 def update_server(server_id: str, server: ServerCreate):
     server = checked(server)
@@ -226,6 +300,8 @@ def remove_server(server_id: str):
         if len(filtered) == len(servers):
             raise HTTPException(status_code=404, detail="server not found")
         save_servers(filtered)
+    friends.forget_server(server_id)
+    sharing.update()
     starting.pop(server_id, None)
     return {"ok": True}
 
@@ -367,11 +443,13 @@ if __name__ == "__main__":
     import uvicorn
 
     terminals.watch()
+    sharing.start()
     # The page asks every 3 seconds: in the log, that would push out what matters
     logging.getLogger("uvicorn.access").addFilter(
-        lambda r: not (r.args[1] == "GET" and r.args[2] in ("/servers", "/terminals") and r.args[4] == 200))
+        lambda r: not (r.args[1] == "GET" and r.args[2] in ("/servers", "/terminals", "/sharing") and r.args[4] == 200))
 
     # host must stay 127.0.0.1 — this API can launch/kill arbitrary local
     # processes with no authentication. Never bind to 0.0.0.0 or expose via
-    # a tunnel/port-forward.
+    # a tunnel/port-forward. (What other devices may see is share.py's: links
+    # to the servers each friend may open, on ports of its own.)
     uvicorn.run(app, host="127.0.0.1", port=PORT)

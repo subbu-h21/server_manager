@@ -43,6 +43,22 @@ Servers started here run in hidden terminals: nothing on screen or in the taskba
 - Only terminals of servers started here are listed, hidden or closed. Any other terminal is left alone, including one where you ran a `start.bat` yourself. (A terminal that a server's own program opens belongs to that server, and ends with it.)
 - If a `start.bat` opens a window of its own (`start "Backend" cmd /k ...`), that one can flash up for a moment before it's hidden.
 
+## Show servers to friends on your Wi-Fi
+
+On the **Friends** page, **Turn on** sharing. Then tell people on the same Wi-Fi to open **`<this PC's name>.local/`** (the page shows the exact address, like `my-laptop.local/`), or let them scan the QR code. Nobody needs an IP address or a port.
+
+1. A new friend chooses **Ask to join** there, with a name and a password of their own. You get a Windows notification.
+2. On the **Friends** page, **Approve…** them and tick the servers they can open. Their page then shows those, whenever they run.
+3. Later, **Choose servers** changes that and **Remove** takes everything back. Both work right away, also for who has a server open.
+
+- A sign-in lasts a day; then they enter the same name and password again. Whoever forgot theirs: remove them, and they ask to join again.
+- Friends can do anything in a server you share that you can: apps that ask no login on this PC ask none of them either. So leave out what posts to your accounts or runs commands. They can't see, start or stop anything else, and never reach this page.
+- Servers that answer only on this PC work too, without changing them: Server Manager passes the connection on. One that moved to another port isn't shown until it's back on its own.
+- Sharing stays on, also on other networks and after a restart, until you **Turn off**. Friends are kept. While it's off, nothing is open to the network.
+- It needs a Wi-Fi where devices can reach each other. Many office, college and guest networks block that; your PC's own hotspot works instead.
+- Windows Firewall has to let Python in on that kind of network (Public or Private); Windows asks the first time.
+- It's plain `http`: on a Wi-Fi without a password, others nearby could read what's sent, passwords too. And browsers don't give a shared app a friend's camera or microphone. An app with `localhost` written into its own page only partly works for them.
+
 ## Run in the background at sign-in
 
 ```
@@ -58,6 +74,7 @@ Makes a scheduled task, "Server Manager", that runs `autostart.py` with `pythonw
 - **Status**, polled every ~3s: *running* (a program from its folder listens on its port), *running on another port instead* (it moved, e.g. because its port was taken: found on one of the 20 ports above its own, where dev servers like Vite move; other programs run from its folder, like a Codex session on a random high port, don't count), *port in use by …* (another program holds its port: a registered server by name, otherwise the program and the folder it seems to run from), *starting* (started from here in the last 30 seconds, or its `.bat` is still at work, and not listening yet), or stopped.
 - **Start**: closes what's left of the server's earlier terminals, then launches the registered `.bat` file (through `run_server.cmd`, which keeps the window when it ends with an error) as an independent process in a hidden terminal, detached from the dashboard. Refused while it runs, while it's starting, and while another program holds its port (the API's `{"replace": true}` stops that program first; `{"anyway": true}` starts it regardless, for a dev server that moves to the next free port).
 - **Stop** (also while it's starting): kills (`taskkill /F /T`) only that server's own programs listening on its port (or where it moved); never a program from elsewhere that happens to hold its port. It also closes the terminals the server was started in here, with whatever else runs in them; never a terminal Server Manager didn't start. Then it checks, 3 seconds later, that none of them listens any more; if one still does (Windows refused to end it, or something started it again), Stop answers "still running on port …" instead of OK.
+- **Friends** (`friends.py`, `share.py`, `guest.html`, `qr.py`): their page is on port 80 (8080, 8880 or 18080 if that's taken). Each server shared with someone gets a port of its own on the network, its port + 20000, and what a signed-in friend sends there is passed on to it as a request for `localhost`, because most dev servers answer only that. Only requests from local addresses, for this PC's own name or an IP address, get through. Names, password hashes (scrypt) and who can open what are in `friends.json` (gitignored).
 - **Terminals** (`terminals.py`): each one's `cmd` is written down in `terminals.json` (gitignored) by process ID and start time, so it's still known after Server Manager restarts. A window counts as opened by a `start.bat` only when its `cmd` was started by one of those. "Nothing running" means that for 5 seconds the `cmd` has had no program under it (a browser it opened doesn't count) and did no work itself, and that nothing else is attached to its window. It then closes if its server has answered, or if it was ended with Ctrl+C; otherwise it counts as stopped with an error (or, when there is no error code, as "stopped, or is waiting for a key": from outside those look the same).
 - **Open**: shown only while the server runs; opens `http://localhost:<port>/` in a new tab (the port it moved to, if it did).
 

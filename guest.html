@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shared servers</title>
+<style>
+  /* What other devices on the Wi-Fi see (share.py): the servers shared right now, nothing to control. Like Server Manager */
+  :root { --canvas: #f3f3f3; --surface: #fff; --line: #e5e5e5; --text: #333; --text-2: #5c5c5c; --accent: #0067c0;
+          --body: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+          --display: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--canvas); color: var(--text); font: 16px/24px var(--body); }
+  main { max-width: 640px; margin: 0 auto; padding: 48px 20px; }
+  h1 { font: 600 30px/36px var(--display); letter-spacing: -0.035em; margin: 0 0 4px; overflow-wrap: anywhere; }
+  p { margin: 0 0 24px; color: var(--text-2); }
+  [hidden] { display: none !important; }
+  form { display: grid; gap: 16px; max-width: 360px; }
+  label { display: grid; gap: 4px; font-size: 14px; line-height: 20px; color: var(--text-2); }
+  input { font: 16px/24px var(--body); padding: 11px 14px; color: var(--text); background: var(--surface); min-width: 0;
+          border: 1px solid #8a8a8a; border-radius: 8px; }
+  button { font: 600 16px/24px var(--body); padding: 12px 24px; color: #fff; background: var(--accent); border: 0; border-radius: 8px;
+           cursor: pointer; }
+  button:disabled { background: #c5c5c5; cursor: default; }
+  button.link { padding: 8px 0; background: none; color: var(--accent); font-weight: 400; justify-self: start; }
+  input:focus-visible, button:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  #problem { margin: 0; color: #c42b1c; }
+  #hint { margin: 0; font-size: 14px; line-height: 20px; }
+  #out { margin-top: 24px; }
+  #list { display: grid; gap: 8px; }
+  #list a { display: flex; align-items: center; justify-content: space-between; gap: 16px; min-height: 64px; padding: 12px 20px;
+            background: var(--surface); border: 1px solid var(--line); border-radius: 8px; color: var(--text);
+            font-weight: 600; text-decoration: none; }
+  #list a:hover { border-color: var(--accent); }
+  #list a:focus-visible { outline: 2px solid var(--text); outline-offset: 2px; }
+  #list b { font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  #list span { color: var(--accent); font-weight: 400; flex: none; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Shared servers</h1>
+  <p id="text" role="status">Looking…</p>
+  <form id="form" hidden>
+    <label>Name<input id="name" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="30" required></label>
+    <label>Password<input id="password" name="password" type="password" autocomplete="current-password" maxlength="200" required></label>
+    <p id="hint" hidden>Pick a name and a password of your own, at least 8 characters. Don't use one you have elsewhere: this connection isn't encrypted.</p>
+    <p id="problem" role="alert" hidden></p>
+    <button id="enter">Sign in</button>
+    <button id="other" class="link" type="button">New here? Ask to join</button>
+  </form>
+  <div id="list"></div>
+  <button id="out" class="link" type="button" hidden>Sign out</button>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let drawn = '';
+let joining = false;  // the form asks to join instead of signing in
+let go = Number(new URLSearchParams(location.search).get('go'));  // the server someone came for, before signing in
+
+function drawForm() {
+  $('hint').hidden = !joining;
+  $('password').autocomplete = joining ? 'new-password' : 'current-password';
+  $('enter').textContent = joining ? 'Ask to join' : 'Sign in';
+  $('other').textContent = joining ? 'I have a name already: sign in' : 'New here? Ask to join';
+  $('problem').hidden = true;
+}
+
+async function look() {
+  let answer = null;
+  let status = 0;
+  try {
+    const res = await fetch('/list');
+    status = res.status;
+    if (status === 200 || status === 403) answer = await res.json();
+  } catch (e) { }
+  if (status === 200 && go) {
+    if (answer.servers.some((s) => s.port === go)) return location.replace(`http://${location.hostname}:${go}/`);
+    go = 0;
+  }
+  const now = JSON.stringify([answer, status]);
+  if (now === drawn) return;  // unchanged: a link being pressed stays where it is
+  drawn = now;
+  const servers = answer?.servers || [];
+  if (answer?.pc) document.title = $('title').textContent = `Shared from ${answer.pc.charAt(0).toUpperCase() + answer.pc.slice(1)}`;
+  $('form').hidden = status !== 401;
+  $('out').hidden = !answer;
+  $('out').textContent = answer ? `Sign out ${answer.name}` : '';
+  $('text').textContent = status === 401 ? 'Sign in to see what is shared with you.'
+    : status === 403 ? `You asked to join as ${answer.name}. This page moves on by itself once you're approved.`
+    : status !== 200 ? "This PC isn't sharing right now, or you're no longer on the same Wi-Fi."
+    : servers.length ? 'Pick one to open it.' : 'Nothing shared with you is running right now. It shows up here by itself.';
+  $('list').replaceChildren(...servers.map((s) => {
+    const link = document.createElement('a');
+    const name = document.createElement('b');
+    const open = document.createElement('span');
+    link.href = `http://${location.hostname}:${Number(s.port)}/`;
+    link.target = '_blank';
+    link.rel = 'noopener';
+    name.textContent = s.name;
+    open.textContent = 'Open';
+    link.append(name, open);
+    return link;
+  }));
+}
+
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('enter').disabled = true;
+  $('problem').hidden = true;
+  let problem = "Couldn't reach this PC. Are you still on the same Wi-Fi?";
+  try {
+    const res = await fetch(joining ? '/join' : '/sign-in', {
+      method: 'POST', body: JSON.stringify({ name: $('name').value, password: $('password').value }),
+    });
+    problem = res.ok ? '' : (await res.json()).detail;
+  } catch (e) { }
+  $('enter').disabled = false;
+  if (problem) {
+    $('problem').textContent = problem;
+    $('problem').hidden = false;
+    return;
+  }
+  $('password').value = '';
+  joining = false;
+  drawForm();
+  look();
+});
+
+$('other').addEventListener('click', () => {
+  joining = !joining;
+  drawForm();
+  $('name').focus();
+});
+
+$('out').addEventListener('click', async () => {
+  try { await fetch('/sign-out', { method: 'POST' }); } catch (e) { }
+  look();
+});
+
+look();
+setInterval(look, 4000);
+</script>
+</body>
+</html>
