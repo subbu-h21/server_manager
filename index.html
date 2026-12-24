@@ -471,7 +471,7 @@ function sharingCard() {
   }
   const url = (address) => esc(address.replace('http://', ''));
   const other = sharing.address_url;
-  return `<div class="notice share"><div>On their device, on the same Wi-Fi, friends open <b>${url(sharing.url)}</b>
+  return `<div class="notice share"><div>On their device, on the same Wi-Fi, friends open <b>${url(sharing.url)}</b>${other ? ` or <b>${url(other)}</b>` : ''}
       <div class="where">New ones choose “Ask to join” there. This stays on, also on other networks, until you turn it off.</div></div>
     <div class="actions">${other ? `<button data-friend="code" aria-expanded="${codeShown}">${codeShown ? 'Hide' : 'Show'} QR code</button>` : ''}
       <button data-friend="off">Turn off</button></div>

@@ -45,7 +45,7 @@ Servers started here run in hidden terminals: nothing on screen or in the taskba
 
 ## Show servers to friends on your Wi-Fi
 
-On the **Friends** page, **Turn on** sharing. Then tell people on the same Wi-Fi to open **`<this PC's name>.local/`** (the page shows the exact address, like `my-laptop.local/`), or let them scan the QR code. Nobody needs an IP address or a port.
+On the **Friends** page, **Turn on** sharing. Then tell people on the same Wi-Fi to open **`<this PC's name>.local/`** (the page shows the exact address, like `my-laptop.local/`, and this PC's IP address for devices that can't find that name), or let them scan the QR code. Nobody needs an IP address or a port.
 
 1. A new friend chooses **Ask to join** there, with a name and a password of their own. You get a Windows notification.
 2. On the **Friends** page, **Approve…** them and tick the servers they can open. Their page then shows those, whenever they run.
